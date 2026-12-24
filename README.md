@@ -9,7 +9,7 @@ It has no dependencies, uses no C code and asks for no capabilities. It comes wi
 ## Use the library
 
 ```sh
-blood pkg add github:Sepinz/blood-subtitle@v0.1.0
+blood pkg add github:Sepinz/blood-subtitle@v0.1.0 --name subtitle
 ```
 
 ```rust
