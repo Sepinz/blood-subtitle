@@ -52,6 +52,7 @@ pub fn parse_srt(text: str) -> Track fails { Error } {
     let from: u64 = 0
     for i in 0..lines.len() {
         if read_timing(lines[i]) is .Some(timing) {
+            if is_lost_text(lines[i][timing.rest..]) { fail Error { kind: .BadTiming, line: i + 1 } }
             let number = cue_number(lines, from, i, previous)
             let end = if number is .Some(n) { n.line } else { i }
             if open is .Some(t) {
@@ -102,5 +103,5 @@ pub fn write_srt(track: Track) -> str {
 priv fn plain_srt_line(line: str) -> str {
     if !is_like_timing(line) { return line.clone() }
     let flat = flatten_arrows(line)
-    if is_like_timing(flat) { flat.replace(">", "") } else { flat }
+    if is_like_timing(flat) { "- $flat" } else { flat }
 }

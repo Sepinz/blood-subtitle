@@ -1,7 +1,7 @@
 /// Command line for `subs`.
 namespace subs
 
-const VERSION: str = "subs 0.1.0"
+const VERSION: str = "subs 0.1.1"
 
 /// The most that is read from standard input. Subtitle files are far smaller.
 const MAX_STDIN: u64 = 67_108_864
@@ -58,13 +58,11 @@ priv fn convert(options: Cli) needs { std.sys.Fs, std.sys.Stdio } fails { Fault 
 
 /// Why the text of a file might not be what its author wrote, if there is a reason.
 priv fn encoding_doubt(bytes: [u8]) -> Option<str> {
-    match subtitle.detect_encoding(bytes) {
-        .Windows1252 => .Some("is not UTF-8, so it was read as Windows-1252. If letters look wrong, convert it to UTF-8 first"),
-        .Utf8 => if (try std.text.from_utf8_slice(bytes)) is .Ok(_) { .None } else {
-            .Some("has bytes that are not valid UTF-8, which were replaced with \u{FFFD}")
-        },
-        .Utf16 => .None,
+    if subtitle.detect_encoding(bytes) == .Windows1252 {
+        return .Some("is not UTF-8, so it was read as Windows-1252. If letters look wrong, convert it to UTF-8 first")
     }
+    if subtitle.has_bad_bytes(bytes) { return .Some("has bytes that can't be read, which were left out or replaced with \u{FFFD}") }
+    .None
 }
 
 /// Whether the file at `path` holds exactly `bytes`, and so may be the input under any name.

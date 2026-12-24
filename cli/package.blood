@@ -1,7 +1,7 @@
 /// `subs`: converts and shifts subtitle files from the command line.
 Package {
     name: "subs"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "."
     entry: "subs.main"
     deps: [Dep { name: "subtitle" }]

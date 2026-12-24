@@ -116,7 +116,7 @@ test "refuses bad options" {
 test "prints its version and help" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         assert run(["--version"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "subs 0.1.0\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "subs 0.1.1\n"
         assert run(["--help"]) == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("--shift")
     }
@@ -142,8 +142,32 @@ test "warns about bytes it can't read" {
         std.sys.Fs.write("a.srt", bytes)?
         assert run(["a.srt"]) == 0
         assert std.sys.Stdio.Capture.stdout_text()?.contains("søt ♪\u{FFFD}")
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("not valid UTF-8")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("can't be read")
         assert run(["a.srt", "-o", "a.srt"]) == 1
         assert std.sys.Fs.read("a.srt")? == bytes
+    }
+}
+
+test "keeps the original of a damaged utf-16 file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let bytes: Vec<u8> = [0xFF, 0xFE]
+        for b in std.bytes.of_str(SRT) {
+            bytes.push(b)
+            bytes.push(0)
+        }
+        std.sys.Fs.write("a.srt", bytes)?
+        assert run(["a.srt", "-o", "a.srt"]) == 0
+        bytes.push('x')
+        std.sys.Fs.write("a.srt", bytes)?
+        assert run(["a.srt", "-o", "a.srt"]) == 1
+        assert std.sys.Fs.read("a.srt")? == bytes
+    }
+}
+
+test "accepts shifts up to their limit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.srt", SRT)?
+        assert run(["a.srt", "--shift", "999999999.999"]) == 0
+        assert run(["a.srt", "--shift", "1000000000"]) == 2
     }
 }

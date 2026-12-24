@@ -9,7 +9,7 @@ It has no dependencies, uses no C code and asks for no capabilities. It comes wi
 ## Use the library
 
 ```sh
-blood pkg add github:Sepinz/blood-subtitle@v0.1.0 --name subtitle
+blood pkg add github:Sepinz/blood-subtitle@v0.1.1 --name subtitle
 ```
 
 ```rust
@@ -30,6 +30,7 @@ test "convert and delay subtitles" {
 | `track.shift(ms)` | Moves every cue later, or earlier if negative |
 | `subtitle.decode(bytes)` | Turns a file's bytes into text: UTF-8, UTF-16 or Windows-1252 |
 | `subtitle.detect_encoding(bytes)` | Says which of those it is |
+| `subtitle.has_bad_bytes(bytes)` | Says whether `decode` has to replace or leave out bytes it can't read |
 
 A `Track` holds `cues`. Each `Cue` has a `start` and `end` in milliseconds and its `text`.
 
@@ -68,7 +69,7 @@ subs: film.srt: line 6: expected two times, such as 00:00:01,000 --> 00:00:02,00
 
 A file that is not UTF-8 or UTF-16 is read as Windows-1252, which suits most older Western European files. Other old encodings, such as Windows-1250 (Polish), 1251 (Russian) and 1254 (Turkish), can't be told apart from it, so **their letters come out wrong**. Convert those files to UTF-8 first.
 
-`subs` prints a warning when it reads a file this way, and won't replace the original. In your own program, check for `.Windows1252` from `subtitle.detect_encoding`.
+`subs` prints a warning when it reads a file this way, and won't replace the original. It does the same for a file with bytes it can't read. In your own program, check for `.Windows1252` from `subtitle.detect_encoding`, and check `subtitle.has_bad_bytes`.
 
 ## What converting changes
 
@@ -83,10 +84,11 @@ A file that is not UTF-8 or UTF-16 is read as Windows-1252, which suits most old
 
 These need an unusual or damaged file:
 
-- A damaged time can be read as text if there is no blank line before the cue and its arrow has lost the `>`.
+- A damaged time can be read as text if there is no blank line before the cue, and either little is left of its arrow or its times have no hours or milliseconds.
 - If there is no blank line between two cues and their numbers don't follow on, such as 1 and then 5, the number stays in the text.
 - If a cue's last line is the number the next cue should have, and that cue has no number, the line is lost.
-- A line of text that is only two times or numbers with an arrow, such as `12:30 → 13:00`, is refused if it comes after a blank line.
+- A line of text that starts with two times and an arrow, such as `10:00:00 -> 18:00:00`, can be refused as a damaged time. After a blank line, so can shorter times, and two times with milliseconds and no arrow.
+- Text on the same line as the times is an error, but only if it starts with a letter or a digit. If its first word looks like a setting, such as `Ann:hello` or `line`, the text is left out.
 
 ## Develop
 

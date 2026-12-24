@@ -2,7 +2,7 @@
 /// Pure Blood: no dependencies, no FFI and no capabilities.
 Package {
     name: "subtitle"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "."
     caps: []
 }

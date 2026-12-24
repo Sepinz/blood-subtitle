@@ -75,8 +75,39 @@ priv fn read_timing(line: str) -> Option<Timing> {
     .Some(Timing { start: start.ms, end: end.ms, rest })
 }
 
+/// The cue settings of WebVTT and the coordinates of SubRip.
+const SETTINGS: [str; 10] = ["align", "line", "position", "region", "size", "vertical", "x1", "x2", "y1", "y2"]
+
+/// Whether `rest`, what follows the times on a timing line, is text or part of a time, which would
+/// be lost. Settings are not, even mistyped ones such as `size;42%`: the standard says to ignore
+/// those. Neither is anything that starts with a symbol or an invisible character.
+priv fn is_lost_text(rest: str) -> bool {
+    let s: view str = rest.trim_view()
+    if s.is_empty() { return false }
+    let first = s.byte(0)
+    if std.text.is_ascii_digit(first) { return true }
+    if first == ',' || first == '.' { return s.len() > 1 && std.text.is_ascii_digit(s.byte(1)) }
+    // The wide space in Chinese and Japanese text.
+    if s.starts_with("\u{3000}") { return false }
+    // In UTF-8, letters start with these bytes. The ones left out start spaces and symbols.
+    let is_letter = std.text.is_ascii_alpha(first) || (first >= 0xC3 && first != 0xE2 && first != 0xEF)
+    is_letter && !is_setting(first_word(s))
+}
+
+/// Whether `word` is a setting such as `line:0`, or starts with the name of one.
+priv fn is_setting(word: str) -> bool {
+    let lower = std.text.ascii_lower_str(word)
+    for name in SETTINGS {
+        if lower.starts_with(name) && (lower.len() == name.len() || !std.text.is_ascii_alpha(lower.byte(name.len()))) { return true }
+    }
+    word.contains(":") && !word.ends_with(":")
+}
+
 /// Digits in the shortest time with hours, `00:00:01`.
 const TIME_DIGITS: u64 = 6
+
+/// Digits in the shortest time in a WebVTT file, `00:01.000`.
+const WHOLE_TIME_DIGITS: u64 = 7
 
 /// Whether `s` has a colon and at least `least` digits, as a time does even if a character is wrong.
 priv fn is_time_like(s: str, least: u64) -> bool {
@@ -122,9 +153,10 @@ const MAX_BROKEN_ARROW: u64 = 16
 
 /// Whether `line` is two times with a mistyped `-->` between them, such as `->`.
 ///
-/// Text can hold two times too, such as `12:30 -> 13:00`. Where a timing line is `expected`, any
-/// arrow counts, as does anything between two times with milliseconds. Elsewhere there must be a
-/// `>`, and a time with hours or milliseconds.
+/// Text can hold two times too, such as `12:30 -> 13:00` or `1:23.456 - 1:24.001`. Where a timing
+/// line is `expected`, any arrow counts, as does anything between two times with milliseconds.
+/// Elsewhere there must be a `>`, and a time with hours or milliseconds, or else what is left of an
+/// arrow between two whole times. An `&` there means that the arrow is escaped.
 priv fn has_broken_arrow(line: str, expected: bool) -> bool {
     let .Some(start) = read_clock(line, skip_spaces(line, 0)) else { return false }
     let at = start.next
@@ -133,9 +165,13 @@ priv fn has_broken_arrow(line: str, expected: bool) -> bool {
     let left: view str = line[0..start.next]
     let arrow: view str = line[start.next..at]
     let right: view str = line[at..end.next]
-    if arrow.contains("-->") { return false }
-    if !expected { return arrow.contains(">") && (is_time_like(left, TIME_DIGITS) || is_time_like(right, TIME_DIGITS)) }
-    arrow.contains(">") || arrow.contains("→") || (has_milliseconds(left) && has_milliseconds(right))
+    let has_arrow = arrow.contains(">") || arrow.contains("→")
+    let is_left_exact = has_milliseconds(left)
+    let is_right_exact = has_milliseconds(right)
+    if expected { return has_arrow || (is_left_exact && is_right_exact) || (arrow.contains("--") && (is_left_exact || is_right_exact)) }
+    if arrow.contains(">") && (is_time_like(left, TIME_DIGITS) || is_time_like(right, TIME_DIGITS)) { return true }
+    let is_whole = is_left_exact && is_right_exact && is_time_like(left, WHOLE_TIME_DIGITS) && is_time_like(right, WHOLE_TIME_DIGITS)
+    is_whole && (has_arrow || arrow.contains("--")) && !arrow.contains("&")
 }
 
 priv fn has_milliseconds(clock: str) -> bool { clock.contains(",") || clock.contains(".") }
@@ -143,6 +179,22 @@ priv fn has_milliseconds(clock: str) -> bool { clock.contains(",") || clock.cont
 /// Whether `line` would be read as a timing line, valid or not, in the middle of a cue's text.
 priv fn is_like_timing(line: str) -> bool {
     read_timing(line) is .Some(_) || has_timed_arrow(line) || has_broken_arrow(line, false)
+}
+
+/// Whether `line` is nothing but two times and settings, even if one character or the arrow is wrong.
+priv fn is_only_timing(line: str) -> bool {
+    if !is_like_timing(line) { return false }
+    let end: u64 = 0
+    while end < line.len() && !is_setting_at(line, end) { end += 1 }
+    let times = line[0..end].clone()
+    is_time_text(times.replace("-", "").replace(">", "").replace("→", ""))
+}
+
+/// Whether a setting such as `line:0` starts at `i`.
+priv fn is_setting_at(line: str, i: u64) -> bool {
+    if i == 0 || line.byte(i - 1) != ' ' || !std.text.is_ascii_alpha(line.byte(i)) { return false }
+    let word: view str = first_word(line[i..])
+    word.contains(":") && is_setting(word)
 }
 
 priv fn push_padded(mut out: str, n: u64, width: u64) {

@@ -105,8 +105,7 @@ test "srt: a mistyped arrow is found without a blank line before it" {
 test "srt: damaging any character of a time is noticed without a blank line" {
     let good = "00:00:03,000 --> 00:00:04,000"
     for i in 0..good.len() {
-        // Without its `>`, nothing sets the line apart from text with two times in it.
-        if good.byte(i) == ' ' || good.byte(i) == '>' { continue }
+        if good.byte(i) == ' ' { continue }
         let line = "${good[0..i]}x${good[i + 1..]}"
         assert srt_error("1\n$TIME\nA\n2\n$line\nB\n") == bad_timing(5)
     }
@@ -139,6 +138,7 @@ test "text like a timing line is written so that it stays text" {
         "00:00:03,000 --> 00:00:04,000", "00:00:03,000 -> 00:00:04,000", "00:00:03,000 -->> 00:00:04,000",
         "00:00:03,000 --> > 00:00:04,000", "00:00:03,000 > ---> 00:00:04,000", "00:00:03,000 -->-> 00:00:04,000",
         "00:0x:03,000 --> 00:00:04,000", "<font>00:00:03,000 -> 00:00:04,000</font>",
+        "<font>00:00:03,000 -- 00:00:04,000</font>", "00:00:03,000 → 00:00:04,000",
     ] {
         for format in [subtitle.Format.Srt, subtitle.Format.Vtt] {
             assert subtitle.parse_srt(subtitle.write_srt(one(format, text)))?.cues.len() == 1
@@ -168,4 +168,230 @@ test "srt: any number set apart in a numbered file is a cue number" {
 test "srt: a cue that is only a number is kept in a file without cue numbers" {
     let t = subtitle.parse_srt("$TIME\n\n42\n00:00:03,000 --> 00:00:04,000\nB\n")?
     assert t.cues[0].text == "42"
+}
+
+test "two times with milliseconds are not text, whatever is between them" {
+    for arrow in ["->", "→", "--O", "---", "--/", "- ->", "---->", "-->>>", "<--->"] {
+        assert srt_error("1\n$TIME\nA\n2\n00:00:03,000 $arrow 00:00:04,000\nB\n") == bad_timing(5)
+        assert vtt_error("WEBVTT\n\n00:01.000 --> 00:02.000\nA\n00:03.000 $arrow 00:04.000\nB\n") == bad_timing(5)
+    }
+    assert vtt_error("WEBVTT\n\n00:01.000 --> 00:02.000\nA\n\n1\n00:01:39 -- 00:01:41.04\nB\n") == bad_timing(7)
+}
+
+test "vtt: an escaped arrow between two times is text" {
+    let text = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n00:00:03.000 --&gt; 00:00:04.000\n"
+    assert subtitle.write_vtt(subtitle.parse_vtt(text)?) == text
+}
+
+test "times are read up to their limits" {
+    let t = subtitle.parse_srt("1\n999999999:59:59,999 --> 999999999:59:59,999\nA\n")?
+    assert t.cues[0].start == 3_599_999_999_999_999
+    assert srt_error("1\n00:60:00,000 --> 00:00:01,000\nA\n") == bad_timing(2)
+    assert srt_error("1\n00:00:60,000 --> 00:00:01,000\nA\n") == bad_timing(2)
+    assert srt_error("1\n1000000000:00:00,000 --> 00:00:01,000\nA\n") == bad_timing(2)
+}
+
+test "character references are read up to their limits" {
+    assert as_srt("&#x10FFFF;&#xD7FF;&#xE000;")? == "\u{10FFFF}\u{D7FF}\u{E000}"
+    assert as_srt("&#x110000; &#xD800; &#xDFFF; &#0; &#; &#x;")? == "&#x110000; &#xD800; &#xDFFF; &#0; &#; &#x;"
+}
+
+test "vtt: a mistyped arrow on the last line of the file is found" {
+    assert vtt_error("WEBVTT\n\nintro\n00:01.000 -> 00:02.000") == bad_timing(4)
+}
+
+test "a file can end in the middle of a line ending" {
+    assert subtitle.parse_srt("1\r\n$TIME\r\nA\r\n")?.cues[0].text == "A"
+    assert srt_error("1\r\n$TIME\r\nA\r\n\r\nB\r\n") is .None
+    assert srt_error("\r\nx") == stray_text(2)
+    assert srt_error("\r\n\r\nx\r\n") == stray_text(3)
+}
+
+test "all the dashes of a long arrow are taken out" {
+    assert subtitle.write_srt(one(.Srt, "00:00:03 -----> 00:00:04")).contains("\n00:00:03 -- 00:00:04\n")
+}
+
+test "most characters must be good for a damaged file to be utf-8" {
+    assert subtitle.detect_encoding([0xC3, 0xA5, 0xC3, 0xA5, ' ', 0xE5]) == .Utf8
+    assert subtitle.detect_encoding([0xC3, 0xA5, ' ', 0xE5]) == .Windows1252
+    // „Fuß“ in Windows-1252, where the last two characters happen to be valid UTF-8.
+    assert subtitle.decode([0x84, 'F', 'u', 0xDF, 0x93]) == "„Fuß“"
+    // A longer character, such as ♪, is unlikely to be valid UTF-8 by chance.
+    assert subtitle.detect_encoding([0xE2, 0x99, 0xAA, ' ', 0xE9]) == .Utf8
+}
+
+test "text or a broken time after the times is noticed" {
+    for line in ["$TIME Hello there", "$TIME Ann: hello there", "00:00:03,000 --> 00:00:0 4,000", "00:00:03,000 --> 00:00:04 ,000", "00:00:03,000 --> 0 0:00:04,000"] {
+        assert srt_error("1\n$line\n\n2\n$TIME\nB\n") == bad_timing(2)
+    }
+    for line in ["00:03.000 --> 00:04.000 Hello there", "00:03.000 --> 00:0 4.000", "00:03.000 --> 00:04 .000"] {
+        assert vtt_error("WEBVTT\n\n$line\n") == bad_timing(3)
+    }
+    assert srt_error("1\n$TIME X1:1 X2:2 Y1:3 Y2:4\nA\n") is .None
+    assert srt_error("1\n$TIME align:start position:0%\nA\n") is .None
+    assert vtt_error("WEBVTT\n\n00:03.000 --> 00:04.000 align: start\nA\n") is .None
+}
+
+test "vtt: a damaged time under a comment is noticed" {
+    let rest = "Hello\n\n00:00:03.000 --> 00:00:04.000\nB\n"
+    assert vtt_error("WEBVTT\n\nNOTE x\n00:00:01.000 -> 00:00:02.000\n$rest") == bad_timing(4)
+    assert vtt_error("WEBVTT\n\nNOTE x\n00:00:0x.000 --> 00:00:02.000\n$rest") == bad_timing(4)
+    assert vtt_error("WEBVTT\n\nNOTE x\n00:00:01.000 -> 00:00:02.000 align:start line:0\n$rest") == bad_timing(4)
+    assert vtt_error("WEBVTT\n\nNOTE x\n00:00:0x.000 --> 00:00:02.000 line:0\n$rest") == bad_timing(4)
+    assert vtt_error("WEBVTT\n\nNOTE x\nmore\n00:00:0x.000 --> 00:00:02.000\n$rest") == bad_timing(5)
+    assert subtitle.parse_vtt("WEBVTT\n\nNOTE a --> b\nc -> d --> e\n\n00:00:03.000 --> 00:00:04.000\nB\n")?.cues.len() == 1
+}
+
+test "vtt: text like a style or region is kept with its cue" {
+    let cue = "WEBVTT\n\n00:01.000 --> 00:02.000\nWeather\n\n"
+    for text in ["Region: North\nRain", "STYLE", "REGION\nNorth"] {
+        let t = subtitle.parse_vtt("$cue$text\n")?
+        assert t.blocks.is_empty()
+        assert t.cues[0].text == "Weather\n\n$text"
+    }
+    for block in ["STYLE\n::cue { color: red }", "REGION\nid:top", "Region: id=top width=40%"] {
+        assert subtitle.parse_vtt("$cue$block\n")?.blocks == [block.clone()]
+    }
+}
+
+test "knows when bytes can't be read" {
+    assert !subtitle.has_bad_bytes([])
+    assert !subtitle.has_bad_bytes(std.bytes.of_str("blå"))
+    assert !subtitle.has_bad_bytes([0xEF, 0xBB, 0xBF, 0xC3, 0xA5])
+    assert !subtitle.has_bad_bytes(['b', 'l', 0xE5])
+    assert !subtitle.has_bad_bytes([0xFF, 0xFE, 'h', 0, 0x3E, 0xD8, 0xD0, 0xDE])
+    assert subtitle.has_bad_bytes([0xEF, 0xBB, 0xBF, 0xE5])
+    assert subtitle.has_bad_bytes([0xFF, 0xFE, 'h', 0, 'i'])
+    assert subtitle.has_bad_bytes([0xFF, 0xFE, 0x00, 0xD8, 'x', 0])
+    assert subtitle.has_bad_bytes([0xFF, 0xFE, 0x00, 0xDC])
+    assert subtitle.has_bad_bytes([0xFE, 0xFF, 0xD8, 0x00])
+    assert subtitle.decode([0xFF, 0xFE, 'h', 0, 'i']) == "h"
+    assert subtitle.decode([0xFF, 0xFE]) == ""
+    assert subtitle.decode([0xFE, 0xFF]) == ""
+    assert subtitle.decode([0xEF, 0xBB, 0xBF]) == ""
+}
+
+test "srt: where a damaged time is expected" {
+    assert srt_error("00:00:01 → 00:00:02\nA\n") == bad_timing(1)
+    assert srt_error("1\n00:00:01 → 00:00:02\nA\n") == bad_timing(2)
+    assert srt_error("1\n$TIME\nA\n\n00:00:03 → 00:00:04\nB\n") == bad_timing(5)
+    assert srt_error("1\n$TIME\nA\n\n2\nxx --> yy\nB\n") == bad_timing(6)
+    assert srt_error("1\n$TIME\nA\n\n3 --> yy\nB\n") == bad_timing(5)
+    assert srt_error("1\n$TIME\nA\n\nxx --> yy\nB\n") is .None
+    assert srt_error("1\n$TIME\nA\n2\n12:3x --> 12:40\nB\n") == bad_timing(5)
+    assert srt_error("1\n$TIME\nA\n10:00.5 - 11:00\n") is .None
+    assert srt_error("1\n$TIME\nA\nabc 10:00:00 --> 11:00:00\n") is .None
+    assert srt_error("1\n$TIME\nA\n5 6 --> 7\n") is .None
+    assert srt_error("1\n$TIME\nA\n10:00, 11.00\t12:00 --> 11:00:00\n") == bad_timing(4)
+}
+
+test "srt: long cue numbers" {
+    let t = subtitle.parse_srt("999999999\n$TIME\nA\n1000000000\n00:00:03,000 --> 00:00:04,000\nB\n1\n00:00:05,000 --> 00:00:06,000\nC\n")?
+    assert t.cues[0].text == "A\n1000000000"
+    let next = subtitle.parse_srt("123456788\n$TIME\nA\n123456789\n00:00:03,000 --> 00:00:04,000\nB\n")?
+    assert next.cues[0].text == "A"
+}
+
+test "a cue that ends exactly at the shift is removed" {
+    let t = one(.Srt, "A")
+    assert t.shift(0 - 1999) == 0
+    let u = one(.Srt, "A")
+    assert u.shift(0 - 2000) == 1
+}
+
+test "only whole times inside vtt text are shifted" {
+    for text in ["<x00:00:01.500>a", "<00:00:01.500", "<00:00:01.500 >a", "00:00:01.500>a", "<"] {
+        let t = one(.Vtt, text)
+        t.shift(1000)
+        assert t.cues[0].text == text
+    }
+}
+
+test "odd tags and references" {
+    assert as_srt("a<>b")? == "ab"
+    assert as_srt("&#1a; &#x2G; &#x2f; &#65;")? == "&#1a; &#x2G; / A"
+}
+
+test "vtt: a mistyped setting is ignored, as the standard says" {
+    for setting in ["align;start", "align :start", "line;0", "line :0%", "position;50%", "region :fred", "size;42%", "size :42%", "vertical;rl", "vertical  :rl", "line 0", "align start", "Align;start", ";align:start", "other:1"] {
+        let t = subtitle.parse_vtt("WEBVTT\n\n00:03.000 --> 00:04.000 $setting\nA\n")?
+        assert t.cues.len() == 1
+        assert t.cues[0].text == "A"
+    }
+    for text in ["sizes vary", "aligned", "Hello", "Ann: hello", "Привет", "5 people"] {
+        assert vtt_error("WEBVTT\n\n00:03.000 --> 00:04.000 $text\n") == bad_timing(3)
+    }
+}
+
+test "what is not text after the times is accepted" {
+    for rest in ["\u{A0}", "\u{3000}", "\u{200F}", "\u{200B}", "{\\an8}", "X1: 100 X2: 200 Y1: 1 Y2: 2", "position: 50%", ".", "<i>", "\u{1A}", "\u{B}", "\u{C}"] {
+        let t = subtitle.parse_srt("1\n$TIME $rest\nHello\n")?
+        assert t.cues.len() == 1
+        assert t.cues[0].text == "Hello"
+        let v = subtitle.parse_vtt("WEBVTT\n\n00:01.000 --> 00:02.000 $rest\nHello\n")?
+        assert v.cues[0].text == "Hello"
+        assert subtitle.parse_vtt(subtitle.write_vtt(v))?.cues == v.cues
+    }
+}
+
+test "times in text and comments are kept" {
+    for line in ["1:23.456 1:24.001", "1:23.456 - 1:24.001", "0:58.2 vs 1:01.5", "2:03.4, then 2:05.1", "1:23.456 -- 1:24.001"] {
+        assert subtitle.parse_srt("1\n$TIME\n$line\n")?.cues[0].text == line
+        assert subtitle.parse_vtt("WEBVTT\n\n00:01.000 --> 00:02.000\nSplits:\n$line\n")?.cues[0].text == "Splits:\n$line"
+    }
+    for line in ["12:30.5 or 13:00", "1:05.3 behind 1:06"] {
+        assert subtitle.parse_srt("1\n$TIME\nHi\n\n$line\n")?.cues[0].text == "Hi\n\n$line"
+    }
+    for comment in ["00:01:00.000 - 00:02:00.000 needs retiming", "00:01:00.000 to 00:02:00.000", "00:01:00.000, 00:02:00.000", "00:01:02 --> fix this", "00:01:02.000 --> is where it starts", "1:23.456 / 1:24.001", "00:01:00.000 -> 00:02:00.000 is late", "00:01:02.000 --> line 5"] {
+        let t = subtitle.parse_vtt("WEBVTT\n\nNOTE\n$comment\n\n00:00:03.000 --> 00:00:04.000\nB\n")?
+        assert t.cues.len() == 1
+    }
+}
+
+test "an escaped arrow where a time is expected is noticed" {
+    for arrow in ["--&gt;", "-&>"] {
+        assert srt_error("1\n$TIME\nA\n\n2\n00:00:03,000 $arrow 00:00:04,000\nB\n") == bad_timing(6)
+        assert vtt_error("WEBVTT\n\n00:01.000 --> 00:02.000\nA\n\n00:03.000 $arrow 00:04.000\nB\n") == bad_timing(6)
+    }
+}
+
+test "vtt: a style after a comment is kept" {
+    for block in ["Region: North", "STYLE\nvideo { color: red }", "REGION\nwidth:40%"] {
+        let t = subtitle.parse_vtt("WEBVTT\n\n00:01.000 --> 00:02.000\nA\n\nNOTE c\n\n$block\n")?
+        assert t.blocks == [block.clone()]
+        assert t.cues[0].text == "A"
+    }
+}
+
+test "srt: only a number right above an unnumbered cue is dropped" {
+    let next = "00:00:03,000 --> 00:00:04,000\nB\n"
+    assert subtitle.parse_srt("$TIME\nA\n\nHello\n$next")?.cues[0].text == "A\n\nHello"
+    assert subtitle.parse_srt("$TIME\nA\n\n5\n\n$next")?.cues[0].text == "A\n\n5"
+    assert subtitle.parse_srt("$TIME\nA\n\n5\n$next")?.cues[0].text == "A"
+}
+
+test "one good time is enough to notice a damaged line" {
+    for line in ["12:30 -> 10:00:00", "10:00:00 -> 12:30", "00:00:03,000 --> soon", "soon --> 00:00:03,000"] {
+        assert srt_error("1\n$TIME\nA\n$line\nB\n") == bad_timing(4)
+    }
+    assert srt_error("1\n$TIME\nA\n1:23.456 -- 00:02.000\n") is .None
+    assert srt_error("1\n$TIME État\n") == bad_timing(2)
+}
+
+test "vtt: a cue right under a comment line keeps it as its identifier" {
+    let t = subtitle.parse_vtt("WEBVTT\n\nNOTE\n00:01.000 --> 00:02.000\nB\n")?
+    assert t.cues.len() == 1
+    assert t.cues[0].id == "NOTE"
+}
+
+test "a shift of nothing removes nothing" {
+    let t = subtitle.parse_srt("1\n00:00:00,000 --> 00:00:00,000\nA\n")?
+    assert t.shift(0) == 0
+    assert t.cues.len() == 1
+}
+
+test "utf-16 pairs are read up to their limits" {
+    assert !subtitle.has_bad_bytes([0xFF, 0xFE, 0x00, 0xD8, 0x00, 0xDC])
+    assert !subtitle.has_bad_bytes([0xFF, 0xFE, 0xFF, 0xDB, 0xFF, 0xDF, 0x00, 0xE0])
+    assert subtitle.has_bad_bytes([0xFF, 0xFE, 0x00, 0xD8, 0x00, 0xE0])
 }

@@ -17,19 +17,25 @@ pub fn detect_encoding(bytes: [u8]) -> Encoding {
     if is_mostly_utf8(std.text.from_utf8_lossy(bytes)) { .Utf8 } else { .Windows1252 }
 }
 
-/// Whether `text` has at least as many valid non-ASCII characters as replaced ones.
+/// Whether `text` has more valid non-ASCII characters than replaced ones. Characters of three bytes or
+/// more count twice, as other encodings rarely look like them.
 priv fn is_mostly_utf8(text: str) -> bool {
     let valid: u64 = 0
     let replaced: u64 = 0
     for i in 0..text.len() {
         if text.byte(i) < 0xC0 { continue }
-        if std.text.matches_at(text, i, "\u{FFFD}") { replaced += 1 } else { valid += 1 }
+        if std.text.matches_at(text, i, "\u{FFFD}") {
+            replaced += 1
+        } else {
+            valid += if text.byte(i) < 0xE0 { 1 } else { 2 }
+        }
     }
-    valid > 0 && valid >= replaced
+    valid > replaced
 }
 
 /// Reads the bytes of a subtitle file as text, in the encoding [[subtitle.detect_encoding]] finds.
-/// Removes a byte-order mark. Bytes that are not valid in the encoding become U+FFFD.
+/// Removes a byte-order mark. Bytes that are not valid in the encoding become U+FFFD, and half
+/// a UTF-16 character at the end is left out. [[subtitle.has_bad_bytes]] can tell you beforehand.
 pub fn decode(bytes: [u8]) -> str {
     let after_mark: u64 = if starts_with_bytes(bytes, [0xEF, 0xBB, 0xBF]) { 3 } else { 0 }
     match detect_encoding(bytes) {
@@ -39,11 +45,41 @@ pub fn decode(bytes: [u8]) -> str {
     }
 }
 
+/// Whether [[subtitle.decode]] has to replace or leave out some of `bytes` because they are not valid.
+pub fn has_bad_bytes(bytes: [u8]) -> bool {
+    match detect_encoding(bytes) {
+        .Utf16 => bytes.len() % 2 == 1 || has_lone_surrogate(utf16_units(bytes[2..], bytes[0] == 0xFE)),
+        .Utf8 => (try std.text.from_utf8_slice(bytes)) is .Err(_),
+        .Windows1252 => false,
+    }
+}
+
+/// Whether `units` has half of a pair of UTF-16 units without its other half.
+priv fn has_lone_surrogate(units: [u16]) -> bool {
+    let i: u64 = 0
+    while i < units.len() {
+        let is_first = units[i] >= 0xD800 && units[i] < 0xDC00
+        let is_second = units[i] >= 0xDC00 && units[i] < 0xE000
+        if is_second { return true }
+        if is_first {
+            i += 1
+            if i == units.len() || units[i] < 0xDC00 || units[i] >= 0xE000 { return true }
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn starts_with_bytes(bytes: [u8], prefix: [u8]) -> bool {
     bytes.len() >= prefix.len() && bytes[0..prefix.len()].eq(prefix)
 }
 
 priv fn decode_utf16(bytes: [u8], big_endian: bool) -> str {
+    std.utf16.utf16_to_utf8_lossy(utf16_units(bytes, big_endian))
+}
+
+/// The whole units in `bytes`. A last odd byte is left out.
+priv fn utf16_units(bytes: [u8], big_endian: bool) -> Vec<u16> {
     let units: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
     let i: u64 = 0
     while i + 1 < bytes.len() {
@@ -52,5 +88,5 @@ priv fn decode_utf16(bytes: [u8], big_endian: bool) -> str {
         units.push(if big_endian { first * 256 + second } else { second * 256 + first })
         i += 2
     }
-    std.utf16.utf16_to_utf8_lossy(units)
+    units
 }
