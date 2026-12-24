@@ -1,0 +1,191 @@
+/// WebVTT (`.vtt`).
+namespace subtitle
+
+/// Whether `text` is the first line of a WebVTT file.
+priv fn has_vtt_header(text: str) -> bool {
+    if !text.starts_with("WEBVTT") { return false }
+    if text.len() == 6 { return true }
+    text.byte(6) == ' ' || text.byte(6) == '\t'
+}
+
+/// The first line from `from` that ends a block: an empty one, or one with an arrow, even a mistyped
+/// one. A line of spaces does not.
+priv fn block_end(lines: [str], from: u64) -> u64 {
+    let i = from
+    while i < lines.len() && !lines[i].is_empty() && !lines[i].contains("-->") && !has_broken_arrow(lines[i], false) { i += 1 }
+    i
+}
+
+/// The first line after the header that starts at `from`.
+priv fn header_end(lines: [str], from: u64) -> u64 {
+    let i = from + 1
+    while i < lines.len() && !is_blank(lines[i]) && !lines[i].contains("-->") && !has_broken_arrow(lines[i], true) { i += 1 }
+    i
+}
+
+priv fn is_note(line: str) -> bool { line == "NOTE" || line.starts_with("NOTE ") || line.starts_with("NOTE\t") }
+
+/// The end of the comment at `i`. Arrows in it are ignored, except in a valid timing line.
+priv fn note_end(lines: [str], i: u64) -> u64 {
+    let end = i + 1
+    while end < lines.len() && !lines[end].is_empty() && read_timing(lines[end]) is .None { end += 1 }
+    end
+}
+
+/// Where the cue block at `i` has its timing line: first, or second after an identifier.
+priv fn timing_line(lines: [str], i: u64) -> Option<u64> {
+    let note = is_note(lines[i])
+    if !note && lines[i].contains("-->") { return .Some(i) }
+    if i + 1 >= lines.len() || !lines[i + 1].contains("-->") { return .None }
+    if note && read_timing(lines[i + 1]) is .None { return .None }
+    .Some(i + 1)
+}
+
+/// The header at `from`, without its `WEBVTT`.
+priv fn read_header(lines: [str], from: u64, to: u64) -> str {
+    let header = lines[from][6..].trim()
+    for n in from + 1..to {
+        header.push("\n")
+        header.push(lines[n])
+    }
+    header
+}
+
+/// The line of a timing line with a mistyped arrow at the start of the block at `i`.
+priv fn broken_timing_line(lines: [str], i: u64) -> Option<u64> {
+    if has_broken_arrow(lines[i], true) { return .Some(i) }
+    if i + 1 < lines.len() && has_broken_arrow(lines[i + 1], true) { return .Some(i + 1) }
+    .None
+}
+
+priv fn is_vtt_block(line: str) -> bool {
+    let name: view str = line.trim_view()
+    name == "STYLE" || name == "REGION" || name.starts_with("Region:")
+}
+
+/// What the block before was, which decides where text that belongs to no block goes.
+@derive(Copy, Eq)
+priv enum Before { Cue, Block, Other }
+
+/// Adds `text`, which a blank line cut off, to the block it was cut from. Fails if there is none.
+priv fn push_cut_text(mut track: Track, before: Before, text: str, line: u64) fails { Error } {
+    match before {
+        .Cue => {
+            let n = track.cues.len() - 1
+            if !track.cues[n].text.is_empty() { track.cues[n].text.push("\n\n") }
+            track.cues[n].text.push(text)
+        }
+        .Block => {
+            let n = track.blocks.len() - 1
+            track.blocks[n].push("\n\n")
+            track.blocks[n].push(text)
+        }
+        .Other => fail Error { kind: .UnexpectedText, line },
+    }
+}
+
+priv fn read_cue(lines: [str], i: u64, at: u64, end: u64) -> Cue fails { Error } {
+    let .Some(t) = read_timing(lines[at]) else { fail Error { kind: .BadTiming, line: at + 1 } }
+    Cue {
+        start: t.start,
+        end: t.end,
+        text: join_lines(lines, at + 1, end),
+        id: if at > i { lines[i].clone() } else { "" },
+        settings: lines[at][t.rest..].trim(),
+    }
+}
+
+/// Parses WebVTT text.
+///
+/// Comments (`NOTE`) are skipped. Text after a blank line is kept with the cue or style before it,
+/// though browsers drop it. Fails if the file does not start with `WEBVTT`, if a cue's times are not
+/// valid, or if there is other text outside a cue.
+pub fn parse_vtt(text: str) -> Track fails { Error } {
+    let lines = split_lines(text)
+    let first = first_line(lines)
+    if first == lines.len() || !has_vtt_header(lines[first]) { fail Error { kind: .MissingHeader, line: 1 } }
+    let i = header_end(lines, first)
+    let track = Track { format: .Vtt, header: read_header(lines, first, i) }
+    let before: Before = .Other
+    while i < lines.len() {
+        if is_blank(lines[i]) {
+            i += 1
+        } else if timing_line(lines, i) is .Some(at) {
+            let end = block_end(lines, at + 1)
+            track.cues.push(read_cue(lines, i, at, end)?)
+            i = end
+            before = .Cue
+        } else if is_note(lines[i]) {
+            i = note_end(lines, i)
+            before = .Other
+        } else if broken_timing_line(lines, i) is .Some(at) {
+            fail Error { kind: .BadTiming, line: at + 1 }
+        } else if is_vtt_block(lines[i]) {
+            let end = block_end(lines, i + 1)
+            track.blocks.push(join_lines(lines, i, end))
+            i = end
+            before = .Block
+        } else if has_vtt_header(lines[i]) {
+            // Joined files repeat the header. A different one can mean that the times differ too.
+            let end = header_end(lines, i)
+            if read_header(lines, i, end) != track.header { fail Error { kind: .UnexpectedText, line: i + 1 } }
+            i = end
+            before = .Other
+        } else {
+            let end = block_end(lines, i)
+            push_cut_text(mut track, before, join_lines(lines, i, end), i + 1)?
+            i = end
+        }
+    }
+    track
+}
+
+/// Writes `track` as WebVTT.
+pub fn write_vtt(track: Track) -> str {
+    let out: str = "WEBVTT"
+    let header = split_lines(track.header)
+    for i in 0..header.len() {
+        if is_blank(header[i]) { continue }
+        out.push(if i == 0 { " " } else { "\n" })
+        out.push(safe_line(header[i]))
+    }
+    out.push("\n")
+    for block in track.blocks {
+        out.push("\n")
+        out.push(flatten_arrows(drop_blank_lines(block)))
+        out.push("\n")
+    }
+    for cue in track.cues {
+        out.push("\n")
+        push_vtt_cue(mut out, cue, track.format)
+    }
+    out
+}
+
+priv fn push_vtt_cue(mut out: str, cue: Cue, format: Format) {
+    if !is_blank(cue.id) {
+        out.push(safe_line(cue.id))
+        out.push("\n")
+    }
+    push_timing(mut out, cue, ".")
+    if !is_blank(cue.settings) {
+        out.push(" ")
+        out.push(safe_line(cue.settings))
+    }
+    out.push("\n")
+    let text = match format {
+        .Srt => srt_to_vtt(cue.text),
+        .Vtt => cue.text.clone(),
+    }
+    for line in split_lines(text) {
+        if is_blank(line) { continue }
+        out.push(plain_vtt_line(line))
+        out.push("\n")
+    }
+}
+
+/// `line` so that it can't be read as a timing line.
+priv fn plain_vtt_line(line: str) -> str {
+    let escaped = line.replace("-->", "--&gt;")
+    if has_broken_arrow(escaped, false) { escaped.replace(">", "&gt;") } else { escaped }
+}

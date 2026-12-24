@@ -1,0 +1,171 @@
+/// Damaged files: every cue is read, or the parser names the line that is wrong.
+namespace subtitle.tests
+
+const TIME: str = "00:00:01,000 --> 00:00:02,000"
+
+priv fn bad_timing(line: u64) -> Option<subtitle.Error> { .Some(subtitle.Error { kind: .BadTiming, line }) }
+
+priv fn stray_text(line: u64) -> Option<subtitle.Error> { .Some(subtitle.Error { kind: .UnexpectedText, line }) }
+
+test "srt: a bad time is found without a blank line before it" {
+    assert srt_error("1\n$TIME\nA\n2\n00:00:0x,000 --> 00:00:04,000\nB\n") == bad_timing(5)
+}
+
+test "srt: a broken arrow or a negative time is not text" {
+    assert srt_error("1\n$TIME\nA\n\n2\n00:00:03,000 -> 00:00:04,000\nB\n") == bad_timing(6)
+    assert srt_error("1\n$TIME\nA\n\n2\n-00:00:03,000 --> 00:00:04,000\nB\n") == bad_timing(6)
+}
+
+test "srt: damaging any character of a time is noticed" {
+    let good = "00:00:03,000 --> 00:00:04,000"
+    for i in 0..good.len() {
+        if good.byte(i) == ' ' { continue }
+        let line = "${good[0..i]}x${good[i + 1..]}"
+        assert srt_error("1\n$TIME\nA\n\n2\n$line\nB\n") is .Some(_)
+    }
+}
+
+test "srt: times and numbers in the text are still text" {
+    let t = subtitle.parse_srt("1\n$TIME\nOpen\n42\n12:30 to 13:00\n\n2\n00:00:03,000 --> 00:00:04,000\nB\n")?
+    assert t.cues.len() == 2
+    assert t.cues[0].text == "Open\n42\n12:30 to 13:00"
+}
+
+test "srt: a number is only dropped if it numbers the next cue" {
+    let t = subtitle.parse_srt("1\n$TIME\nThe answer is\n42\n00:00:03,000 --> 00:00:04,000\nB\n")?
+    assert t.cues[0].text == "The answer is\n42"
+    let gap = subtitle.parse_srt("1\n$TIME\nA\n\n2\n\n00:00:03,000 --> 00:00:04,000\nB\n")?
+    assert gap.cues[0].text == "A"
+}
+
+test "srt: joined files with a second byte-order mark" {
+    let t = subtitle.parse_srt("1\n$TIME\nA\n\n\u{FEFF}1\n00:00:03,000 --> 00:00:04,000\nB\n")?
+    assert t.cues[0].text == "A"
+}
+
+test "srt: a file of numbers is not subtitles" {
+    assert srt_error("1\n2\n3\n") == stray_text(1)
+    assert srt_error("7\n") == stray_text(1)
+}
+
+test "vtt: a bad time is found wherever it is" {
+    assert vtt_error("WEBVTT\n00:0x.000 --> 00:02.000\nHi\n") == bad_timing(2)
+    assert vtt_error("WEBVTT\n\n00:01.000 -> 00:02.000\nHi\n") == bad_timing(3)
+    assert vtt_error("WEBVTT\n\n00:01.000 --> 00:02.000\nA\n00:03.000 --> bad\nB\n") == bad_timing(5)
+    assert vtt_error("WEBVTT\n\nNOTE1\n00:01.000 --> bad\nHi\n") == bad_timing(4)
+}
+
+test "vtt: text outside a cue is an error" {
+    assert vtt_error("WEBVTT\n\nfoo\nbar\n00:0x.000 --> 00:02.000\nHi\n") is .Some(_)
+    assert vtt_error("WEBVTT\n\nlost paragraph\n") == stray_text(3)
+    assert vtt_error("WEBVTT\n\nNOTE a\n\nstill the comment?\n") == stray_text(5)
+}
+
+test "vtt: a line of spaces does not end a cue" {
+    let t = subtitle.parse_vtt("WEBVTT\n\n00:01.000 --> 00:02.000\nA\n \nB\n")?
+    assert t.cues[0].text == "A\n \nB"
+    assert subtitle.write_vtt(t) == "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA\nB\n"
+}
+
+test "words in angle brackets are not tags in srt" {
+    assert as_vtt("<i am here> and <u there?> <s o s>")? == "&lt;i am here&gt; and &lt;u there?&gt; &lt;s o s&gt;"
+    assert as_vtt("<b1>x <i/> <fontana>")? == "&lt;b1&gt;x &lt;i/&gt; &lt;fontana&gt;"
+    assert as_vtt("<s>gone</s> <i >x</i>")? == "gone <i>x</i>"
+}
+
+test "vtt tags with other names are dropped" {
+    assert as_srt("<b1>x</b1> <i.loud am>y</i>")? == "x <i>y</i>"
+}
+
+test "shifting moves the times inside vtt text" {
+    let t = one(.Vtt, "one <00:00:01.500>two <00:01.750><i>three</i>")
+    t.shift(10_000)
+    assert t.cues[0].text == "one <00:00:11.500>two <00:00:11.750><i>three</i>"
+    t.shift(0 - 11_600)
+    assert t.cues[0].start == 0
+    assert t.cues[0].text == "one two <00:00:00.150><i>three</i>"
+    let s = one(.Srt, "<00:00:01.500>")
+    s.shift(1000)
+    assert s.cues[0].text == "<00:00:01.500>"
+}
+
+test "a utf-8 mark means utf-8 even with a bad byte" {
+    assert subtitle.decode([0xEF, 0xBB, 0xBF, 0xC3, 0xA5, 0xE5]) == "å\u{FFFD}"
+}
+
+test "srt: a mistyped arrow is found without a blank line before it" {
+    for line in ["00:00:03,000 -> 00:00:04,000", "00:00:03,000 -x> 00:00:04,000", "00:00:03 -> 00:00:04", "00:00:03,000 -- > 00:00:04"] {
+        assert srt_error("1\n$TIME\nA\n2\n$line\nB\n") == bad_timing(5)
+    }
+    for line in ["00:00:03 -> 00:00:04", "00:03 -> 00:04", "00:00:03,000 ———> 00:00:04,000", "00:00:03,000 → 00:00:04,000"] {
+        assert srt_error("1\n$TIME\nA\n\n2\n$line\nB\n") == bad_timing(6)
+    }
+}
+
+test "srt: damaging any character of a time is noticed without a blank line" {
+    let good = "00:00:03,000 --> 00:00:04,000"
+    for i in 0..good.len() {
+        // Without its `>`, nothing sets the line apart from text with two times in it.
+        if good.byte(i) == ' ' || good.byte(i) == '>' { continue }
+        let line = "${good[0..i]}x${good[i + 1..]}"
+        assert srt_error("1\n$TIME\nA\n2\n$line\nB\n") == bad_timing(5)
+    }
+}
+
+test "srt: times and arrows in ordinary text are not cues" {
+    for line in [
+        "Recorded 2024-05-01 12:30 --> upload", "2024-05-01 12:30 --> upload", "Uptime 100:00:00 --> reboot",
+        "Score: 100 200 --> 300", "12:30 --> home", "12:30 -> 13:00", "Open 10:00:00 -> 18:00:00", "00:00:03 - 00:00:04",
+    ] {
+        let t = subtitle.parse_srt("1\n$TIME\n$line\n")?
+        assert t.cues[0].text == line
+        assert subtitle.parse_srt(subtitle.write_srt(t))? == t
+    }
+}
+
+test "srt: numbers set apart from their times" {
+    let t = subtitle.parse_srt("1\n\n$TIME\nA\n\n2\n\n00:00:03,000 --> 00:00:04,000\nB\n")?
+    assert t.cues[0].text == "A"
+}
+
+test "vtt: a mistyped arrow is found wherever it is" {
+    assert vtt_error("WEBVTT\n\n00:01.000 --> 00:02.000\nA\n00:03.000 -> 00:04.000\nB\n") == bad_timing(5)
+    assert vtt_error("WEBVTT\n00:01 -> 00:02\nHi\n") == bad_timing(2)
+    assert vtt_error("WEBVTT\n\nintro\n00:01.000 -> 00:02.000\nHi\n") == bad_timing(4)
+}
+
+test "text like a timing line is written so that it stays text" {
+    for text in [
+        "00:00:03,000 --> 00:00:04,000", "00:00:03,000 -> 00:00:04,000", "00:00:03,000 -->> 00:00:04,000",
+        "00:00:03,000 --> > 00:00:04,000", "00:00:03,000 > ---> 00:00:04,000", "00:00:03,000 -->-> 00:00:04,000",
+        "00:0x:03,000 --> 00:00:04,000", "<font>00:00:03,000 -> 00:00:04,000</font>",
+    ] {
+        for format in [subtitle.Format.Srt, subtitle.Format.Vtt] {
+            assert subtitle.parse_srt(subtitle.write_srt(one(format, text)))?.cues.len() == 1
+            assert subtitle.parse_vtt(subtitle.write_vtt(one(format, text)))?.cues.len() == 1
+        }
+    }
+}
+
+test "srt tags can have attributes" {
+    assert as_vtt("<b class=\"a\">x</b>")? == "<b>x</b>"
+}
+
+test "srt: an odd character next to the arrow is found without a blank line" {
+    for line in ["00:00:03,000 x--> 00:00:04,000", "00:00:03,000 \u{A0}--> 00:00:04,000", "00:00:03,000 |--> 00:00:04,000", "00:00:03\t,000 --> 00:00:04,000"] {
+        assert srt_error("1\n$TIME\nA\n2\n$line\nB\n") == bad_timing(5)
+    }
+}
+
+test "srt: any number set apart in a numbered file is a cue number" {
+    let t = subtitle.parse_srt("1\n$TIME\nA\n\n5\n\n00:00:03,000 --> 00:00:04,000\nB\n")?
+    assert t.cues[0].text == "A"
+    let doubled = subtitle.parse_srt("1\r\r\n$TIME\r\r\nA\r\r\n\r\r\n7\r\r\n00:00:03,000 --> 00:00:04,000\r\r\nB\r\r\n")?
+    assert doubled.cues[0].text == "A"
+    assert doubled.cues[1].text == "B"
+}
+
+test "srt: a cue that is only a number is kept in a file without cue numbers" {
+    let t = subtitle.parse_srt("$TIME\n\n42\n00:00:03,000 --> 00:00:04,000\nB\n")?
+    assert t.cues[0].text == "42"
+}

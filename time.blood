@@ -1,0 +1,168 @@
+/// Times and timing lines, shared by both formats.
+namespace subtitle
+
+@derive(Copy)
+priv struct Timing { start: u64, end: u64, rest: u64 }
+
+@derive(Copy)
+priv struct Clock { ms: u64, next: u64 }
+
+/// More hours than this many digits can hold are refused, so a time always fits in 64 bits.
+const MAX_HOUR_DIGITS: u64 = 9
+
+priv fn skip_digits(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn number(s: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { n = n * 10 + (s.byte(i) - '0').to_u64() }
+    n
+}
+
+/// The digits after the decimal mark as milliseconds: `5` is 500, and digits past the third are dropped.
+priv fn fraction(s: str, from: u64, to: u64) -> u64 {
+    let ms: u64 = 0
+    let unit: u64 = 100
+    for i in from..to {
+        ms += (s.byte(i) - '0').to_u64() * unit
+        unit = unit / 10
+    }
+    ms
+}
+
+/// Reads `[H:]MM:SS[,mmm]` at `from`, with `,` or `.` before the milliseconds.
+priv fn read_clock(s: str, from: u64) -> Option<Clock> {
+    let parts: Vec<u64> = []
+    let at = from
+    loop {
+        let to = skip_digits(s, at)
+        if to == at || to - at > MAX_HOUR_DIGITS { return .None }
+        parts.push(number(s, at, to))
+        at = to
+        if parts.len() == 3 || at >= s.len() || s.byte(at) != ':' { break }
+        at += 1
+    }
+    let n = parts.len()
+    if n < 2 || parts[n - 1] > 59 || parts[n - 2] > 59 { return .None }
+    let hours: u64 = if n == 3 { parts[0] } else { 0 }
+    let ms = ((hours * 60 + parts[n - 2]) * 60 + parts[n - 1]) * 1000
+    if at < s.len() && (s.byte(at) == ',' || s.byte(at) == '.') {
+        let to = skip_digits(s, at + 1)
+        if to == at + 1 { return .None }
+        ms += fraction(s, at + 1, to)
+        at = to
+    }
+    .Some(Clock { ms, next: at })
+}
+
+/// Reads a line such as `00:00:01,000 --> 00:00:02,000`. `rest` is where any settings start.
+priv fn read_timing(line: str) -> Option<Timing> {
+    let .Some(start) = read_clock(line, skip_spaces(line, 0)) else { return .None }
+    let arrow = skip_spaces(line, start.next)
+    if !std.text.matches_at(line, arrow, "-->") { return .None }
+    let .Some(end) = read_clock(line, skip_spaces(line, arrow + 3)) else { return .None }
+    let rest = skip_spaces(line, end.next)
+    if rest == end.next && rest < line.len() { return .None }
+    .Some(Timing { start: start.ms, end: end.ms, rest })
+}
+
+/// Digits in the shortest time with hours, `00:00:01`.
+const TIME_DIGITS: u64 = 6
+
+/// Whether `s` has a colon and at least `least` digits, as a time does even if a character is wrong.
+priv fn is_time_like(s: str, least: u64) -> bool {
+    let digits: u64 = 0
+    for i in 0..s.len() {
+        if std.text.is_ascii_digit(s.byte(i)) { digits += 1 }
+    }
+    digits >= least && s.contains(":")
+}
+
+/// Whether `s` has only characters found in a time and spaces, but for one odd character.
+priv fn is_time_text(s: str) -> bool {
+    let odd: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let is_inside_character = c >= 0x80 && c < 0xC0
+        if std.text.is_ascii_digit(c) || c == ':' || c == ',' || c == '.' || c == ' ' || c == '\t' || is_inside_character { continue }
+        odd += 1
+    }
+    odd <= 1
+}
+
+priv fn first_word(s: str) -> view str {
+    let i: u64 = 0
+    while i < s.len() && !std.text.is_ascii_space(s.byte(i)) { i += 1 }
+    s[0..i]
+}
+
+/// Whether `line` has a `-->` between what were meant to be two times. Only one has to be close to
+/// a time, but no other words can come before the arrow.
+priv fn has_timed_arrow(line: str) -> bool {
+    let .Ok(arrow) = try std.text.find(line, "-->") else { return false }
+    let before: view str = line[0..arrow]
+    let left: view str = before.trim_view()
+    let after: view str = line[arrow + 3..]
+    let right: view str = first_word(after.trim_view())
+    if first_word(left).len() < left.len() { return is_time_text(left) && is_time_like(right, TIME_DIGITS) }
+    is_time_like(left, TIME_DIGITS) || is_time_like(right, TIME_DIGITS) || (is_time_like(left, 1) && is_time_like(right, 1))
+}
+
+/// The most bytes, spaces included, that a mistyped `-->` takes up.
+const MAX_BROKEN_ARROW: u64 = 16
+
+/// Whether `line` is two times with a mistyped `-->` between them, such as `->`.
+///
+/// Text can hold two times too, such as `12:30 -> 13:00`. Where a timing line is `expected`, any
+/// arrow counts, as does anything between two times with milliseconds. Elsewhere there must be a
+/// `>`, and a time with hours or milliseconds.
+priv fn has_broken_arrow(line: str, expected: bool) -> bool {
+    let .Some(start) = read_clock(line, skip_spaces(line, 0)) else { return false }
+    let at = start.next
+    while at < line.len() && at - start.next <= MAX_BROKEN_ARROW && !std.text.is_ascii_digit(line.byte(at)) { at += 1 }
+    let .Some(end) = read_clock(line, at) else { return false }
+    let left: view str = line[0..start.next]
+    let arrow: view str = line[start.next..at]
+    let right: view str = line[at..end.next]
+    if arrow.contains("-->") { return false }
+    if !expected { return arrow.contains(">") && (is_time_like(left, TIME_DIGITS) || is_time_like(right, TIME_DIGITS)) }
+    arrow.contains(">") || arrow.contains("→") || (has_milliseconds(left) && has_milliseconds(right))
+}
+
+priv fn has_milliseconds(clock: str) -> bool { clock.contains(",") || clock.contains(".") }
+
+/// Whether `line` would be read as a timing line, valid or not, in the middle of a cue's text.
+priv fn is_like_timing(line: str) -> bool {
+    read_timing(line) is .Some(_) || has_timed_arrow(line) || has_broken_arrow(line, false)
+}
+
+priv fn push_padded(mut out: str, n: u64, width: u64) {
+    for _ in std.text.decimal_len(n)..width { out.push("0") }
+    std.text.push_u64(mut out, n)
+}
+
+/// Appends `ms` as `HH:MM:SS` and then `mark` and three digits of milliseconds.
+priv fn push_clock(mut out: str, ms: u64, mark: str) {
+    push_padded(mut out, ms / 3_600_000, 2)
+    out.push(":")
+    push_padded(mut out, ms / 60_000 % 60, 2)
+    out.push(":")
+    push_padded(mut out, ms / 1000 % 60, 2)
+    out.push(mark)
+    push_padded(mut out, ms % 1000, 3)
+}
+
+priv fn push_timing(mut out: str, cue: Cue, mark: str) {
+    push_clock(mut out, cue.start, mark)
+    out.push(" --> ")
+    push_clock(mut out, cue.end, mark)
+}

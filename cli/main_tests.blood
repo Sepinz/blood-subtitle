@@ -1,0 +1,149 @@
+/// Runs `subs` against an in-memory file system and captured output.
+namespace subs
+
+const SRT: str = "1\n00:00:01,000 --> 00:00:02,000\nTom & Jerry\n"
+
+test "converts by the output file's name" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.srt", SRT)?
+        assert run(["a.srt", "-o", "b.VTT"]) == 0
+        assert std.sys.Fs.read_text("b.VTT")? == "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nTom &amp; Jerry\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "prints to standard output in the input's format" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.srt", SRT)?
+        assert run(["a.srt"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == SRT
+    }
+}
+
+test "reads standard input" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("WEBVTT\n\n00:01.000 --> 00:02.000\n<v Ann>Hi\n")
+        assert run(["-", "--to", "srt"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\n00:00:01,000 --> 00:00:02,000\nHi\n"
+    }
+}
+
+test "shifts later and earlier" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.srt", SRT)?
+        assert run(["a.srt", "--shift", "1.5"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("00:00:02,500 --> 00:00:03,500")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["a.srt", "--shift=-0.25"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("00:00:00,750 --> 00:00:01,750")
+    }
+}
+
+test "says how many cues a shift removed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.srt", "$SRT\n2\n00:00:08,000 --> 00:00:09,000\nB\n")?
+        assert run(["a.srt", "--shift=-5"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "1\n00:00:03,000 --> 00:00:04,000\nB\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "subs: removed 1 cue(s) that would end before the start\n"
+    }
+}
+
+test "never replaces a file with nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.srt", SRT)?
+        assert run(["a.srt", "--shift=-99", "-o", "a.srt"]) == 1
+        assert std.sys.Fs.read_text("a.srt")? == SRT
+        std.sys.write_text("empty.srt", "\n")?
+        assert run(["empty.srt", "-o", "a.srt"]) == 1
+        assert std.sys.Fs.read_text("a.srt")? == SRT
+    }
+}
+
+test "asks for a format when the output's name has none it knows" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.srt", SRT)?
+        assert run(["a.srt", "-o", "out.ass"]) == 2
+        assert !std.sys.Fs.exists("out.ass")?
+        assert run(["a.srt", "-o", "out.txt", "--to", "srt"]) == 0
+        assert std.sys.Fs.read_text("out.txt")? == SRT
+    }
+}
+
+test "a dash as the output is standard output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.srt", SRT)?
+        assert run(["a.srt", "-o", "-"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == SRT
+        assert !std.sys.Fs.exists("-")?
+    }
+}
+
+test "can write over its input" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.srt", SRT)?
+        assert run(["a.srt", "-s", "1", "-o", "a.srt"]) == 0
+        assert std.sys.Fs.read_text("a.srt")?.contains("00:00:02,000 --> 00:00:03,000")
+    }
+}
+
+test "explains failures and leaves the output alone" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("bad.srt", "1\n00:00:0x,000 --> 00:00:02,000\nA\n")?
+        assert run(["bad.srt", "-o", "out.srt"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "subs: bad.srt: line 2: expected two times, such as 00:00:01,000 --> 00:00:02,000\n"
+        assert !std.sys.Fs.exists("out.srt")?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run(["missing.srt"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("subs: can't read missing.srt: ")
+    }
+}
+
+test "refuses bad options" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("a.srt", SRT)?
+        assert run([]) == 2
+        assert run(["a.srt", "--to", "ass"]) == 2
+        assert run(["a.srt", "--shift", "soon"]) == 2
+        assert run(["a.srt", "--shift=1.2345"]) == 2
+        assert run(["a.srt", "--shift=-"]) == 2
+        assert run(["a.srt", "--shift=.-5"]) == 2
+        assert run(["a.srt", "--shift=99999999999999999999"]) == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "prints its version and help" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "subs 0.1.0\n"
+        assert run(["--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--shift")
+    }
+}
+
+test "warns when it had to guess the encoding, and keeps the original" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let bytes: Vec<u8> = std.bytes.of_str(SRT)
+        bytes.push(0xE5)
+        std.sys.Fs.write("a.srt", bytes)?
+        assert run(["a.srt", "-o", "b.srt"]) == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("read as Windows-1252")
+        assert std.sys.Fs.read_text("b.srt")?.contains("å")
+        assert run(["a.srt", "--shift", "1", "-o", "./a.srt"]) == 1
+        assert std.sys.Fs.read("a.srt")? == bytes
+    }
+}
+
+test "warns about bytes it can't read" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let bytes: Vec<u8> = std.bytes.of_str("${SRT}søt ♪")
+        bytes.push(0xE2)
+        std.sys.Fs.write("a.srt", bytes)?
+        assert run(["a.srt"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("søt ♪\u{FFFD}")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not valid UTF-8")
+        assert run(["a.srt", "-o", "a.srt"]) == 1
+        assert std.sys.Fs.read("a.srt")? == bytes
+    }
+}

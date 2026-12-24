@@ -1,0 +1,197 @@
+/// Converting cue text between SubRip and WebVTT markup.
+namespace subtitle
+
+/// A tag such as `<b>` or `</font>`: its lowercase name, what follows the name, and where the text
+/// after the tag starts.
+priv struct Tag { name: str, rest: str, closing: bool, next: u64 }
+
+@derive(Copy)
+priv struct Entity { scalar: u32, next: u64 }
+
+/// The longest character reference that is read, such as `#x0010FFFF`.
+const MAX_ENTITY: u64 = 12
+
+/// Where `end` is next, searching from `at` and giving up at a `stop` or after `limit` bytes.
+priv fn find_close(s: str, at: u64, end: u8, stop: u8, limit: u64) -> Option<u64> {
+    for i in at..std.num.min(s.len(), at.saturating_add(limit)) {
+        if s.byte(i) == end { return .Some(i) }
+        if s.byte(i) == stop { return .None }
+    }
+    .None
+}
+
+/// The tag at `at`, where `s` has a `<`. `None` if another `<` or the end comes before its `>`.
+priv fn read_tag(s: str, at: u64) -> Option<Tag> {
+    let .Some(close) = find_close(s, at + 1, '>', '<', std.u64.MAX) else { return .None }
+    let closing = s.byte(at + 1) == '/'
+    let from: u64 = if closing { at + 2 } else { at + 1 }
+    let to = from
+    while to < close && s.byte(to) != '.' && !std.text.is_ascii_space(s.byte(to)) { to += 1 }
+    let name = s[from..to].clone()
+    .Some(Tag { name: std.text.ascii_lower_str(name), rest: s[to..close].clone(), closing, next: close + 1 })
+}
+
+/// Whether both formats have the tag.
+priv fn is_shared_tag(name: str) -> bool { name == "b" || name == "i" || name == "u" }
+
+/// Whether `tag` is one SubRip has. Text can stand in angle brackets too, so `<i am here>` is not,
+/// but `<i class="x">` is.
+priv fn is_srt_tag(tag: Tag) -> bool {
+    if tag.name == "font" { return !tag.rest.starts_with(".") }
+    (is_shared_tag(tag.name) || tag.name == "s") && (is_blank(tag.rest) || tag.rest.contains("="))
+}
+
+priv fn push_tag(mut out: str, tag: Tag) {
+    out.push(if tag.closing { "</" } else { "<" })
+    out.push(tag.name)
+    out.push(">")
+}
+
+priv fn named_entity(name: str) -> Option<u32> {
+    match name {
+        "amp" => .Some(0x26),
+        "lt" => .Some(0x3C),
+        "gt" => .Some(0x3E),
+        "quot" => .Some(0x22),
+        "apos" => .Some(0x27),
+        "nbsp" => .Some(0xA0),
+        "lrm" => .Some(0x200E),
+        "rlm" => .Some(0x200F),
+        _ => .None,
+    }
+}
+
+/// The value of `#39` or `#x27`. `None` unless it is a character that can be written.
+priv fn numeric_entity(name: str) -> Option<u32> {
+    let hex = name.starts_with("#x") || name.starts_with("#X")
+    let from: u64 = if hex { 2 } else { 1 }
+    if name.len() == from { return .None }
+    let base: u32 = if hex { 16 } else { 10 }
+    let n: u32 = 0
+    for i in from..name.len() {
+        let c = std.text.ascii_lower(name.byte(i))
+        let digit: u32 = if std.text.is_ascii_digit(c) {
+            (c - '0').to_u32()
+        } else if hex && c >= 'a' && c <= 'f' {
+            (c - 'a').to_u32() + 10
+        } else {
+            return .None
+        }
+        n = n * base + digit
+        if n > 0x10FFFF { return .None }
+    }
+    if n == 0 || (n >= 0xD800 && n <= 0xDFFF) { .None } else { .Some(n) }
+}
+
+/// The character reference at `at`, where `s` has a `&`.
+priv fn read_entity(s: str, at: u64) -> Option<Entity> {
+    let .Some(end) = find_close(s, at + 1, ';', '&', MAX_ENTITY) else { return .None }
+    let name = s[at + 1..end].clone()
+    let scalar = if name.starts_with("#") { numeric_entity(name) } else { named_entity(name) }
+    if scalar is .Some(c) { .Some(Entity { scalar: c, next: end + 1 }) } else { .None }
+}
+
+/// Where the text after a `{\an8}` style code starts, if there is one at `at`.
+priv fn skip_style_code(s: str, at: u64) -> Option<u64> {
+    if !std.text.matches_at(s, at, "{\\") { return .None }
+    let .Some(close) = find_close(s, at + 1, '}', '{', std.u64.MAX) else { return .None }
+    .Some(close + 1)
+}
+
+/// SubRip text as WebVTT text. Keeps `b`, `i` and `u`, drops `font`, `s` and `{\an8}` style
+/// codes, and escapes everything else that WebVTT would read as markup.
+priv fn srt_to_vtt(s: str) -> str {
+    let out: str = ""
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let next = i + 1
+        let with: str = ""
+        if c == '&' {
+            if read_entity(s, i) is .Some(e) {
+                i = e.next
+                continue
+            }
+            with = "&amp;"
+        } else if c == '>' {
+            with = "&gt;"
+        } else if c == '<' {
+            with = "&lt;"
+            if read_tag(s, i) is .Some(tag) {
+                if is_srt_tag(tag) {
+                    with = ""
+                    if is_shared_tag(tag.name) { push_tag(mut with, tag) }
+                    next = tag.next
+                }
+            }
+        } else if c == '{' {
+            let .Some(after) = skip_style_code(s, i) else {
+                i = next
+                continue
+            }
+            next = after
+        } else {
+            i = next
+            continue
+        }
+        out.push(s[kept..i])
+        out.push(with)
+        kept = next
+        i = next
+    }
+    out.push(s[kept..])
+    out
+}
+
+/// WebVTT text as SubRip text. Keeps `b`, `i` and `u`, drops every other tag but not the text
+/// inside it, and replaces character references.
+priv fn vtt_to_srt(s: str) -> str {
+    let out: str = ""
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let next = i + 1
+        let with: str = ""
+        if c == '&' {
+            if read_entity(s, i) is .Some(e) {
+                std.text.push_scalar(mut with, e.scalar)
+                next = e.next
+            }
+        } else if c == '<' {
+            if read_tag(s, i) is .Some(tag) {
+                if is_shared_tag(tag.name) { push_tag(mut with, tag) }
+                next = tag.next
+            }
+        }
+        if next > i + 1 {
+            out.push(s[kept..i])
+            out.push(with)
+            kept = next
+        }
+        i = next
+    }
+    out.push(s[kept..])
+    out
+}
+
+/// WebVTT text with the times inside it, such as `<00:00:01.500>`, moved by `by` milliseconds.
+/// Removes a time that would be at or before zero.
+priv fn shift_stamps(s: str, by: u64, later: bool) -> str {
+    let out: str = ""
+    let kept: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) != '<' { continue }
+        let .Some(clock) = read_clock(s, i + 1) else { continue }
+        if clock.next >= s.len() || s.byte(clock.next) != '>' { continue }
+        out.push(s[kept..i])
+        kept = clock.next + 1
+        if !later && clock.ms <= by { continue }
+        out.push("<")
+        push_clock(mut out, if later { clock.ms.saturating_add(by) } else { clock.ms - by }, ".")
+        out.push(">")
+    }
+    out.push(s[kept..])
+    out
+}

@@ -1,0 +1,103 @@
+/// WebVTT reading and writing.
+namespace subtitle.tests
+
+priv fn vtt_error(text: str) -> Option<subtitle.Error> {
+    match try subtitle.parse_vtt(text) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "vtt: reads identifiers, settings and short times" {
+    let t = subtitle.parse_vtt("WEBVTT\n\nintro\n00:01.000 --> 00:02.500 line:0  align:start\nHello\nthere\n\n01:02:03.004 --> 01:02:04.000\nBye\n")?
+    assert t.format == .Vtt
+    assert t.cues.len() == 2
+    assert t.cues[0].id == "intro"
+    assert t.cues[0].start == 1000
+    assert t.cues[0].end == 2500
+    assert t.cues[0].settings == "line:0  align:start"
+    assert t.cues[0].text == "Hello\nthere"
+    assert t.cues[1].id == ""
+    assert t.cues[1].start == 3723004
+}
+
+test "vtt: keeps the header, styles and regions, and skips notes" {
+    let t = subtitle.parse_vtt("\u{FEFF}WEBVTT - My film\r\nKind: captions\r\n\r\nSTYLE\r\n::cue { color: red }\r\n\r\nREGION\r\nid:top\r\n\r\nNOTE a comment\r\nstill a comment\r\n\r\n00:01.000 --> 00:02.000\r\nHi\r\n")?
+    assert t.header == "- My film\nKind: captions"
+    assert t.blocks == ["STYLE\n::cue { color: red }", "REGION\nid:top"]
+    assert t.cues.len() == 1
+    assert t.cues[0].text == "Hi"
+}
+
+test "vtt: needs its header" {
+    assert vtt_error("00:01.000 --> 00:02.000\nHi\n") == .Some(subtitle.Error { kind: .MissingHeader, line: 1 })
+    assert vtt_error("WEBVTTX\n") == .Some(subtitle.Error { kind: .MissingHeader, line: 1 })
+    assert vtt_error("") == .Some(subtitle.Error { kind: .MissingHeader, line: 1 })
+    assert vtt_error("WEBVTT") == .None
+}
+
+test "vtt: names the line of a bad time" {
+    assert vtt_error("WEBVTT\n\nintro\n00:01.000 --> soon\nHi\n") == .Some(subtitle.Error { kind: .BadTiming, line: 4 })
+}
+
+test "vtt: writes everything it reads" {
+    let text = "WEBVTT - My film\nKind: captions\n\nSTYLE\n::cue { color: red }\n\nintro\n00:00:01.000 --> 00:00:02.500 line:0\n<v Ann>Hello &amp; hi\n\n00:00:03.000 --> 00:00:04.000\nBye\n"
+    assert subtitle.write_vtt(subtitle.parse_vtt(text)?) == text
+}
+
+test "vtt: writes an empty track" {
+    assert subtitle.write_vtt(subtitle.Track { format: .Vtt }) == "WEBVTT\n"
+}
+
+test "vtt: identifiers, settings and header text cannot break the file" {
+    let t = subtitle.Track {
+        format: .Vtt,
+        header: "a\n\nb --> c",
+        cues: [subtitle.Cue { start: 0, end: 1000, text: "A\n\nB", id: "x\n--> y", settings: "line:0\nalign:start" }],
+    }
+    let back = subtitle.parse_vtt(subtitle.write_vtt(t))?
+    assert back.cues.len() == 1
+    assert back.cues[0].text == "A\nB"
+    assert back.cues[0].settings == "line:0 align:start"
+}
+
+test "vtt: keeps header lines when the first has no title" {
+    let text = "WEBVTT\nKind: captions\n\n00:00:01.000 --> 00:00:02.000\nHi\n"
+    assert subtitle.write_vtt(subtitle.parse_vtt(text)?) == text
+}
+
+test "vtt: finds cues with no blank line between them" {
+    let t = subtitle.parse_vtt("WEBVTT\n00:01.000 --> 00:02.000\nA\n00:03.000 --> 00:04.000\nB\n")?
+    assert t.header == ""
+    assert t.cues.len() == 2
+    assert t.cues[0].text == "A"
+}
+
+test "vtt: text after a blank line stays with its cue or style" {
+    let t = subtitle.parse_vtt("WEBVTT\n\nSTYLE\n::cue {\n\n  color: red }\n\n00:01.000 --> 00:02.000\nA\n\nB\nC\n\n00:03.000 --> 00:04.000\n\nD\n")?
+    assert t.blocks == ["STYLE\n::cue {\n\n  color: red }"]
+    assert t.cues.len() == 2
+    assert t.cues[0].text == "A\n\nB\nC"
+    assert t.cues[1].text == "D"
+    assert subtitle.write_vtt(t) == "WEBVTT\n\nSTYLE\n::cue {\n  color: red }\n\n00:00:01.000 --> 00:00:02.000\nA\nB\nC\n\n00:00:03.000 --> 00:00:04.000\nD\n"
+}
+
+test "vtt: keeps regions written the old way" {
+    let t = subtitle.parse_vtt("WEBVTT\n\nRegion: id=fred width=40%\nRegion: id=bill\n\n00:01.000 --> 00:02.000 region:fred\nA\n")?
+    assert t.blocks == ["Region: id=fred width=40%\nRegion: id=bill"]
+    assert t.cues[0].settings == "region:fred"
+}
+
+test "vtt: accepts blank lines before the header" {
+    let text = "\u{FEFF}\n\r\nWEBVTT - x\n\n00:01.000 --> 00:02.000\nA\n"
+    assert subtitle.detect(text) == .Vtt
+    assert subtitle.parse(text)?.header == "- x"
+    assert vtt_error("\nWEBVTT\n\n00:01.000 --> bad\n") == .Some(subtitle.Error { kind: .BadTiming, line: 4 })
+}
+
+test "vtt: reads joined files if their headers match" {
+    let part = "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n00:01.000 --> 00:02.000\nA\n\n"
+    assert subtitle.parse_vtt("$part$part")?.cues.len() == 2
+    let other = part.replace("MPEGTS:0", "MPEGTS:900000")
+    assert vtt_error("$part$other") == .Some(subtitle.Error { kind: .UnexpectedText, line: 7 })
+}

@@ -1,0 +1,56 @@
+/// Text encodings found in subtitle files.
+namespace subtitle
+
+/// A text encoding [[subtitle.decode]] can read.
+@derive(Copy, Eq, Show)
+pub enum Encoding { Utf8, Utf16, Windows1252 }
+
+/// The encoding of a subtitle file: the one its byte-order mark names, or else UTF-8 if most of its
+/// non-ASCII characters are valid in it.
+///
+/// Anything else is taken for Windows-1252, the usual encoding of older Western European files.
+/// That is a guess: other old encodings, such as Windows-1251 for Russian, can't be told apart from
+/// it, and come out as the wrong letters.
+pub fn detect_encoding(bytes: [u8]) -> Encoding {
+    if starts_with_bytes(bytes, [0xFF, 0xFE]) || starts_with_bytes(bytes, [0xFE, 0xFF]) { return .Utf16 }
+    if starts_with_bytes(bytes, [0xEF, 0xBB, 0xBF]) || (try std.text.from_utf8_slice(bytes)) is .Ok(_) { return .Utf8 }
+    if is_mostly_utf8(std.text.from_utf8_lossy(bytes)) { .Utf8 } else { .Windows1252 }
+}
+
+/// Whether `text` has at least as many valid non-ASCII characters as replaced ones.
+priv fn is_mostly_utf8(text: str) -> bool {
+    let valid: u64 = 0
+    let replaced: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) < 0xC0 { continue }
+        if std.text.matches_at(text, i, "\u{FFFD}") { replaced += 1 } else { valid += 1 }
+    }
+    valid > 0 && valid >= replaced
+}
+
+/// Reads the bytes of a subtitle file as text, in the encoding [[subtitle.detect_encoding]] finds.
+/// Removes a byte-order mark. Bytes that are not valid in the encoding become U+FFFD.
+pub fn decode(bytes: [u8]) -> str {
+    let after_mark: u64 = if starts_with_bytes(bytes, [0xEF, 0xBB, 0xBF]) { 3 } else { 0 }
+    match detect_encoding(bytes) {
+        .Utf16 => decode_utf16(bytes[2..], bytes[0] == 0xFE),
+        .Utf8 => std.text.from_utf8_lossy(bytes[after_mark..]),
+        .Windows1252 => std.text.from_windows_1252(bytes),
+    }
+}
+
+priv fn starts_with_bytes(bytes: [u8], prefix: [u8]) -> bool {
+    bytes.len() >= prefix.len() && bytes[0..prefix.len()].eq(prefix)
+}
+
+priv fn decode_utf16(bytes: [u8], big_endian: bool) -> str {
+    let units: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        let first = bytes[i].to_u16()
+        let second = bytes[i + 1].to_u16()
+        units.push(if big_endian { first * 256 + second } else { second * 256 + first })
+        i += 2
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}

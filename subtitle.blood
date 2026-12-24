@@ -1,0 +1,114 @@
+/// Subtitle tracks and cues, format detection, and timing shifts.
+namespace subtitle
+
+/// A subtitle file format.
+@derive(Copy, Eq, Show)
+pub enum Format { Srt, Vtt }
+
+/// One piece of text and when it is on screen. Times are in milliseconds.
+@derive(Eq, Show)
+pub struct Cue {
+    pub start: u64
+    pub end: u64
+    /// The text, with the markup of its track's `format`. Lines are separated by `\n`.
+    pub text: str
+    /// The WebVTT cue identifier. SubRip numbers are not kept, because writing renumbers them.
+    pub id: str = ""
+    /// WebVTT cue settings, such as `line:0 align:start`.
+    pub settings: str = ""
+}
+
+/// A subtitle file.
+@derive(Eq, Show)
+pub struct Track {
+    /// The format whose markup the cues use. Writing the other format converts it.
+    pub format: Format
+    pub cues: Vec<Cue> = []
+    /// WebVTT header text: what follows `WEBVTT`, up to the first blank line.
+    pub header: str = ""
+    /// WebVTT `STYLE` and `REGION` blocks, unparsed and in order.
+    pub blocks: Vec<str> = []
+}
+
+/// Why a file could not be read.
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    /// A WebVTT file does not start with `WEBVTT`.
+    MissingHeader
+    /// A timing line does not hold two valid times.
+    BadTiming
+    /// There is text where a cue should be.
+    UnexpectedText
+}
+
+/// A parse failure and the 1-based line it is on.
+@derive(Copy, Eq)
+pub struct Error {
+    pub kind: ErrorKind
+    pub line: u64
+}
+
+impl std.Show for ErrorKind {
+    fn show(k: Self, mut s: str) {
+        match k {
+            .MissingHeader => s.push("expected WEBVTT at the start of the file"),
+            .BadTiming => s.push("expected two times, such as 00:00:01,000 --> 00:00:02,000"),
+            .UnexpectedText => s.push("expected a cue, but found other text"),
+        }
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        s.push("line ")
+        std.text.push_u64(mut s, e.line)
+        s.push(": ")
+        std.Show.show(e.kind, mut s)
+    }
+}
+
+/// The format `text` looks like: WebVTT if it starts with `WEBVTT`, otherwise SubRip.
+pub fn detect(text: str) -> Format {
+    let lines = split_lines(text)
+    let first = first_line(lines)
+    if first < lines.len() && has_vtt_header(lines[first]) { .Vtt } else { .Srt }
+}
+
+/// Parses `text`, detecting its format.
+pub fn parse(text: str) -> Track fails { Error } {
+    match detect(text) {
+        .Srt => parse_srt(text)?,
+        .Vtt => parse_vtt(text)?,
+    }
+}
+
+/// Writes `track` as `format`, converting its markup if needed.
+pub fn write(track: Track, format: Format) -> str {
+    match format {
+        .Srt => write_srt(track),
+        .Vtt => write_vtt(track),
+    }
+}
+
+/// Moves every cue by `ms` milliseconds: later if positive, earlier if negative.
+/// A cue that would start before zero starts at zero. Returns how many cues were removed
+/// because they would end at or before zero. Times inside WebVTT text, such as `<00:00:01.500>`,
+/// move with their cue.
+pub fn Track.shift(mut t: Track, ms: i64) -> u64 {
+    if ms == 0 { return 0 }
+    let by = std.i64.unsigned_abs(ms)
+    let kept: Vec<Cue> = Vec.with_capacity(t.cues.len())
+    let removed: u64 = 0
+    for cue in move std.mem.take(mut t.cues) {
+        if ms < 0 && cue.end <= by {
+            removed += 1
+            continue
+        }
+        let start = if ms < 0 { cue.start.saturating_sub(by) } else { cue.start.saturating_add(by) }
+        let end = if ms < 0 { cue.end - by } else { cue.end.saturating_add(by) }
+        let text = if t.format == .Vtt { shift_stamps(cue.text, by, ms > 0) } else { cue.text.clone() }
+        kept.push(Cue { start, end, text, ..cue })
+    }
+    t.cues = kept
+    removed
+}

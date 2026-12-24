@@ -1,0 +1,153 @@
+/// Command line for `subs`.
+namespace subs
+
+const VERSION: str = "subs 0.1.0"
+
+/// The most that is read from standard input. Subtitle files are far smaller.
+const MAX_STDIN: u64 = 67_108_864
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(short: "o", value_name: "FILE", help: "write to FILE, replacing it, instead of standard output") priv output: Option<str>,
+    @cli.Command(short: "t", value_name: "FORMAT", help: "srt or vtt (default: from FILE's name, then INPUT's format)") priv to: Option<str>,
+    @cli.Command(short: "s", value_name: "SECONDS", help: "move every cue later, or earlier if negative: --shift=-1.5") priv shift: Option<str>,
+    @cli.Command(positional: true, value_name: "INPUT", help: "subtitle file to read (`-` for standard input)") priv input: str,
+}
+
+/// Why the program stops: the message to print and the exit code.
+priv struct Fault { why: str, code: u8 = 1 }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } { run(std.os.args()) }
+
+/// Runs the program with `args` and returns its exit code: 0, 1 for a failure, or 2 for bad usage.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let options = cli.parse_versioned<Cli>("subs", VERSION, args) catch { u => return cli.report(move u) }
+    try {
+        convert(options)?
+        0
+    } catch {
+        Fault { why, code } => {
+            std.sys.Stdio.eprintln("subs: $why")
+            code
+        }
+    }
+}
+
+priv fn convert(options: Cli) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let by: i64 = if options.shift is .Some(text) { parse_seconds(text)? } else { 0 }
+    let path = output_file(options)
+    let format = choose_format(options.to, path)?
+    let bytes = read_input(options.input)?
+    let track = subtitle.parse(subtitle.decode(bytes)) catch {
+        subtitle.Error { kind, line } => fail Fault { why: "${options.input}: ${subtitle.Error { kind, line }}" }
+    }
+    let doubt = encoding_doubt(bytes)
+    let removed = track.shift(by)
+    if path is .Some(p) && track.cues.is_empty() { fail Fault { why: "no cues to write, so $p was not written" } }
+    if doubt is .Some(d) {
+        if path is .Some(p) && has_bytes(p, bytes) {
+            fail Fault { why: "${options.input} $d. The original was not replaced; choose another name for -o" }
+        }
+        std.sys.Stdio.eprintln("subs: ${options.input} $d")
+    }
+    write_output(path, subtitle.write(track, format ?? track.format))?
+    if removed > 0 {
+        std.sys.Stdio.eprintln("subs: removed $removed cue(s) that would end before the start")
+    }
+}
+
+/// Why the text of a file might not be what its author wrote, if there is a reason.
+priv fn encoding_doubt(bytes: [u8]) -> Option<str> {
+    match subtitle.detect_encoding(bytes) {
+        .Windows1252 => .Some("is not UTF-8, so it was read as Windows-1252. If letters look wrong, convert it to UTF-8 first"),
+        .Utf8 => if (try std.text.from_utf8_slice(bytes)) is .Ok(_) { .None } else {
+            .Some("has bytes that are not valid UTF-8, which were replaced with \u{FFFD}")
+        },
+        .Utf16 => .None,
+    }
+}
+
+/// Whether the file at `path` holds exactly `bytes`, and so may be the input under any name.
+priv fn has_bytes(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(old) => old[0..].eq(bytes),
+        .Err(_) => false,
+    }
+}
+
+/// The file to write, or `None` for standard output.
+priv fn output_file(options: Cli) -> Option<str> {
+    if options.output is .Some(path) && path != "-" { .Some(path.clone()) } else { .None }
+}
+
+priv fn read_input(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    if path != "-" {
+        return std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind, .. } => fail Fault { why: "can't read $path: $kind" }
+        }
+    }
+    let input = std.sys.Stdio.read_all_bytes(MAX_STDIN) catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail Fault { why: "standard input is larger than 64 MiB" }
+        std.sys.IoError { kind, .. } => fail Fault { why: "can't read standard input: $kind" }
+    }
+    std.bytes.Bytes.into_vec(input)
+}
+
+priv fn write_output(path: Option<str>, text: str) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let name = if path is .Some(p) { p.clone() } else { "standard output" }
+    try {
+        if path is .Some(p) {
+            std.sys.write_text(p, text)?
+        } else {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault { why: "can't write $name: $kind" }
+    }
+}
+
+/// The format `--to` names, or else the one the output file's name ends in. `None` means the input's
+/// format, which is only used for standard output.
+priv fn choose_format(to: Option<str>, path: Option<str>) -> Option<subtitle.Format> fails { Fault } {
+    if to is .Some(name) {
+        if format_named(name) is .Some(format) { return .Some(format) }
+        fail Fault { why: "unknown format '$name'; use srt or vtt", code: 2 }
+    }
+    let .Some(name) = path else { return .None }
+    if (try std.text.rfind(name, ".")) is .Ok(dot) {
+        if format_named(name[dot + 1..].clone()) is .Some(format) { return .Some(format) }
+    }
+    fail Fault { why: "can't tell the format from the name $name; add --to srt or --to vtt", code: 2 }
+}
+
+priv fn format_named(name: str) -> Option<subtitle.Format> {
+    match std.text.ascii_lower_str(name) {
+        "srt" => .Some(.Srt),
+        "vtt" => .Some(.Vtt),
+        _ => .None,
+    }
+}
+
+/// Reads seconds such as `2`, `+1.5` or `-0.25` as milliseconds.
+priv fn parse_seconds(text: str) -> i64 fails { Fault } {
+    let negative = text.starts_with("-")
+    let from: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let point = std.text.find(text, ".") ?? text.len()
+    if point < from { fail bad_seconds(text) }
+    let whole = text[from..point].clone()
+    let decimals = if point < text.len() { text[point + 1..].clone() } else { "0" }
+    if !all_digits(whole) || !all_digits(decimals) || whole.len() > 9 || decimals.len() > 3 { fail bad_seconds(text) }
+    while decimals.len() < 3 { decimals.push("0") }
+    let ms = (std.text.parse_i64(whole) ?? 0) * 1000 + (std.text.parse_i64(decimals) ?? 0)
+    if negative { 0 - ms } else { ms }
+}
+
+priv fn bad_seconds(text: str) -> Fault { Fault { why: "bad shift '$text'; use seconds, such as 1.5 or -0.25", code: 2 } }
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}

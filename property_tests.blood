@@ -1,0 +1,97 @@
+/// Checks that hold for any input, tried on files put together from awkward pieces.
+namespace subtitle.tests
+
+const PIECES: [str; 26] = [
+    "\n", "\n\n", "\r\n", "\r", " ", "1", "42", "WEBVTT\n", "NOTE", "STYLE\n", "REGION\n", "-->",
+    "00:00:01,000 --> 00:00:02,000", "00:03.000 --> 00:04.000 line:0", "00:00:0x --> 1", "<i>", "</b>", "<", ">",
+    "&", "&amp;", "&#x110000;", "{\\an8}", "🫐", "å", "Hello",
+]
+
+priv fn random_file(mut random: std.Tape) -> str {
+    let out = match random.pick(3) {
+        0 => "WEBVTT\n\n",
+        1 => "1\n00:00:01,000 --> 00:00:02,000\n",
+        _ => "",
+    }
+    for _ in 0..random.pick(40) { out.push(PIECES[random.pick(26)]) }
+    out
+}
+
+priv fn same_times(before: subtitle.Track, after: subtitle.Track) -> bool {
+    if before.cues.len() != after.cues.len() { return false }
+    for i in 0..before.cues.len() {
+        if before.cues[i].start != after.cues[i].start || before.cues[i].end != after.cues[i].end { return false }
+    }
+    true
+}
+
+/// Whether `text` could have a line `n`, however its lines end.
+priv fn is_line_of(text: str, n: u64) -> bool {
+    n >= 1 && n <= std.text.count(text, "\n") + std.text.count(text, "\r") + 1
+}
+
+test "writing a file in either format keeps every cue and its times" (seed: u64, mut random: std.Tape) {
+    for _ in 0..4 {
+        let text = random_file(mut random)
+        match try subtitle.parse(text) {
+            .Ok(track) => {
+                assert same_times(track, subtitle.parse_srt(subtitle.write_srt(track))?)
+                assert same_times(track, subtitle.parse_vtt(subtitle.write_vtt(track))?)
+            }
+            .Err(e) => assert is_line_of(text, e.line),
+        }
+    }
+}
+
+test "writing is stable: a second pass changes nothing" (seed: u64, mut random: std.Tape) {
+    for _ in 0..4 {
+        let text = random_file(mut random)
+        match try subtitle.parse(text) {
+            .Ok(track) => {
+                let once = subtitle.write(track, track.format)
+                assert subtitle.write(subtitle.parse(once)?, track.format) == once
+            }
+            .Err(e) => assert is_line_of(text, e.line),
+        }
+    }
+}
+
+test "any bytes decode" (seed: u64, mut random: std.Tape) {
+    let bytes: Vec<u8> = [0xFF, 0xFE]
+    for _ in 0..random.pick(60) { bytes.push(random.pick(256).to_u8()) }
+    let text = subtitle.decode(bytes)
+    assert text.len() <= bytes.len() * 3
+}
+
+const LINES: [str; 10] = [
+    "Hello", "42", "2", "<i>søt</i>", "a --> b", "- Yes.", "at 12:30 --> 13:00", "🫐 & more", "<i am here>", "{\\an8}top",
+]
+
+/// A SubRip file with `texts` as its cues, one second each, written as untidily as players allow.
+priv fn untidy_srt(texts: [str], mut random: std.Tape) -> str {
+    let newline = if random.pick(2) == 0 { "\n" } else { "\r\n" }
+    let out: str = ""
+    for i in 0..texts.len() {
+        out.push("${i + 1}$newline")
+        out.push("00:00:${i + 10}${if random.pick(2) == 0 { "," } else { "." }}000 --> 00:00:${i + 11},000$newline")
+        out.push(texts[i].replace("\n", newline))
+        out.push(newline)
+        for _ in 0..random.pick(3) { out.push(newline) }
+    }
+    out
+}
+
+test "no cue or line of text goes missing from an untidy file" (seed: u64, mut random: std.Tape) {
+    let texts: Vec<str> = []
+    for _ in 0..random.pick(12) + 1 {
+        let text = LINES[random.pick(10)].clone()
+        for _ in 0..random.pick(3) { text.push("\n${LINES[random.pick(10)]}") }
+        texts.push(text)
+    }
+    let track = subtitle.parse(untidy_srt(texts, mut random))?
+    assert track.cues.len() == texts.len()
+    for i in 0..texts.len() {
+        assert track.cues[i].text == texts[i]
+        assert track.cues[i].start == (i + 10) * 1000
+    }
+}

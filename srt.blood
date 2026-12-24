@@ -1,0 +1,106 @@
+/// SubRip (`.srt`).
+namespace subtitle
+
+/// Whether line `i` stands where a timing line should: after a blank line, or after a number that does.
+priv fn is_timing_place(lines: [str], i: u64) -> bool {
+    if i == 0 || is_blank(lines[i - 1]) { return true }
+    is_number(lines[i - 1]) && (i == 1 || is_blank(lines[i - 2]))
+}
+
+/// Whether line `i`, which is not a valid timing line, was meant to be one.
+priv fn is_damaged_timing(lines: [str], i: u64) -> bool {
+    let line: view str = lines[i].trim_view()
+    if is_like_timing(line) { return true }
+    if !is_timing_place(lines, i) { return false }
+    if !line.contains("-->") { return has_broken_arrow(line, true) }
+    std.text.is_ascii_digit(line.byte(0)) || (i > 0 && is_number(lines[i - 1]))
+}
+
+@derive(Copy)
+priv struct CueNumber { line: u64, value: u64 }
+
+/// The number of the cue whose timing line is at `i`, looking back as far as `from`.
+///
+/// A number can also be the last line of the text before. It is this cue's if it is one more than
+/// `previous`, the number of the cue before, or if a blank line sets it apart from that text. If the
+/// cue before has no number, it must also be right above the timing line, and not be all the text
+/// there is. Nothing comes before the first cue, where `from` is 0.
+priv fn cue_number(lines: [str], from: u64, i: u64, previous: Option<u64>) -> Option<CueNumber> {
+    let end = i
+    while end > from && is_blank(lines[end - 1]) { end -= 1 }
+    if end == from || !is_number(lines[end - 1]) { return .None }
+    let at = end - 1
+    let digits: view str = lines[at].trim_view()
+    let value: u64 = if digits.len() > MAX_HOUR_DIGITS { 0 } else { number(digits, 0, digits.len()) }
+    let apart = at > from && is_blank(lines[at - 1])
+    let has_text = !join_lines(lines, from, at).is_empty()
+    let follows = if previous is .Some(p) { value == p + 1 } else { false }
+    if from == 0 || follows || (apart && (previous is .Some(_) || (end == i && has_text))) { .Some(CueNumber { line: at, value }) } else { .None }
+}
+
+/// Parses SubRip text.
+///
+/// Reads what players accept: any line ending, missing or wrong cue numbers, `.` for `,`, no
+/// hours, and cues with no blank line between them. Fails if a cue's times are not valid, or if
+/// the file has text but does not start with a cue.
+pub fn parse_srt(text: str) -> Track fails { Error } {
+    let lines = split_lines(text)
+    let track = Track { format: .Srt }
+    let open: Option<Timing> = .None
+    let previous: Option<u64> = .None
+    let first_number: Option<u64> = .None
+    let from: u64 = 0
+    for i in 0..lines.len() {
+        if read_timing(lines[i]) is .Some(timing) {
+            let number = cue_number(lines, from, i, previous)
+            let end = if number is .Some(n) { n.line } else { i }
+            if open is .Some(t) {
+                track.cues.push(Cue { start: t.start, end: t.end, text: join_lines(lines, from, end) })
+            }
+            previous = if number is .Some(n) { .Some(n.value) } else { .None }
+            open = .Some(timing)
+            from = i + 1
+        } else if is_damaged_timing(lines, i) {
+            fail Error { kind: .BadTiming, line: i + 1 }
+        } else if open is .None && !is_blank(lines[i]) {
+            if !is_number(lines[i]) { fail Error { kind: .UnexpectedText, line: i + 1 } }
+            if first_number is .None { first_number = .Some(i + 1) }
+        }
+    }
+    if open is .Some(t) {
+        track.cues.push(Cue { start: t.start, end: t.end, text: join_lines(lines, from, lines.len()) })
+    } else if first_number is .Some(line) {
+        fail Error { kind: .UnexpectedText, line }
+    }
+    track
+}
+
+/// Writes `track` as SubRip, with cues numbered from 1. SubRip has no place for WebVTT headers,
+/// styles, identifiers or settings, so they are left out.
+pub fn write_srt(track: Track) -> str {
+    let out: str = ""
+    for i in 0..track.cues.len() {
+        if i > 0 { out.push("\n") }
+        std.text.push_u64(mut out, i + 1)
+        out.push("\n")
+        push_timing(mut out, track.cues[i], ",")
+        out.push("\n")
+        let text = match track.format {
+            .Srt => track.cues[i].text.clone(),
+            .Vtt => vtt_to_srt(track.cues[i].text),
+        }
+        for line in split_lines(text) {
+            if is_blank(line) { continue }
+            out.push(plain_srt_line(line))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// `line` so that it can't be read as a timing line.
+priv fn plain_srt_line(line: str) -> str {
+    if !is_like_timing(line) { return line.clone() }
+    let flat = flatten_arrows(line)
+    if is_like_timing(flat) { flat.replace(">", "") } else { flat }
+}
