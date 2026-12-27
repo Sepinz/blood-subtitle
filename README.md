@@ -4,7 +4,7 @@ Read, write, convert and shift SubRip (`.srt`) and WebVTT (`.vtt`) subtitles in 
 
 It has no dependencies, uses no C code and asks for no capabilities. It comes with `subs`, a small command-line tool.
 
-> Blood is pre-alpha, so a new compiler version can break this package. Tested with Blood 0.0.22 on Windows.
+> Blood is pre-alpha, so a new compiler version can break this package. Tested with Blood 0.0.25 on Windows.
 
 ## Use the library
 
